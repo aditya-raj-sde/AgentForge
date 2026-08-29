@@ -1,0 +1,114 @@
+# k8s/stateful/minio.yaml
+
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: minio
+  namespace: distributed-lovable-core
+spec:
+  selector:
+    matchLabels:
+      app: minio
+  serviceName: minio
+  replicas: 1
+  template:
+    metadata:
+      labels:
+        app: minio
+    spec:
+      containers:
+        - name: minio
+          image: minio/minio:latest
+          # The MinIO image has ENTRYPOINT=["minio"] and CMD=[].
+          # Kubernetes `args` replaces CMD, so the final command becomes:
+          #   minio server /data --console-address :9001
+          #
+          # `server`             → run in server mode (not client/gateway mode)
+          # `/data`              → storage root directory where all bucket data lives.
+          #                        matches the volumeMount.mountPath below so objects
+          #                        are written to the GCP Persistent Disk, not lost on restart
+          # `--console-address`  → without this, MinIO picks a random port for the
+          #                        web UI on every restart. This pins it to 9001.
+          # `:9001`              → 0.0.0.0:9001, listen on all interfaces.
+          #                        Port 9000 (S3 API) is MinIO's hardcoded default
+          #                        and does not need to be specified.
+          args: ["server", "/data", "--console-address", ":9001"]
+          ports:
+            - containerPort: 9000   # S3 API — Spring Boot app connects here
+            - containerPort: 9001   # Web console UI — browser access via port-forward
+          readinessProbe:
+            httpGet:
+              path: /minio/health/ready
+              port: 9000
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          startupProbe:
+            httpGet:
+              path: /minio/health/ready
+              port: 9000
+            failureThreshold: 20
+            periodSeconds: 10
+            timeoutSeconds: 5
+          env:
+            # MINIO_ROOT_USER and MINIO_ROOT_PASSWORD are the admin credentials.
+            # Instead of hardcoding them here (which would expose secrets in Git),
+            # they are pulled from a Kubernetes Secret named "app-secrets".
+            # Kubernetes injects the decoded value as a plain env var at runtime.
+            # MinIO reads these on startup to set the root admin account.
+            - name: MINIO_ROOT_USER
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets       # the Secret object in this namespace
+                  key: MINIO_ACCESS_KEY    # the key inside that Secret
+            - name: MINIO_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: app-secrets
+                  key: MINIO_SECRET_KEY
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 250m
+              # MinIO is written in Go — no JVM, no heap config needed.
+              # Go manages memory natively so 256Mi is sufficient for single-node dev.
+              memory: 256Mi
+          volumeMounts:
+            # Mounts the PVC at /data — must match the `server /data` arg above.
+            # This is where MinIO physically stores all buckets and objects
+            # on the GCP Persistent Disk provisioned by the PVC below.
+            - name: minio-data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: minio-data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            # No storageClassName → GKE uses its default StorageClass (standard-rwo).
+            # GKE auto-provisions a 10Gi GCP Persistent Disk and binds it to this PVC.
+            # (zips, assets, generated code) which are larger than Kafka message logs.
+            storage: 10Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: minio
+  namespace: distributed-lovable-core
+spec:
+  # No clusterIP: None here — this is a regular Service (not headless).
+  # MinIO is single-replica and does not need per-pod DNS names like Kafka does.
+  # A regular ClusterIP Service is sufficient: one stable virtual IP for the app to use.
+  selector:
+    app: minio
+  ports:
+    - name: api
+      port: 9000      # Spring Boot S3 client connects here (minio:9000)
+      targetPort: 9000
+    - name: console
+      port: 9001      # Web UI — access via: kubectl port-forward svc/minio 9001:9001
+      targetPort: 9001

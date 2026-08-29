@@ -1,0 +1,13 @@
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: lovable-tls
+  namespace: distributed-lovable-core
+spec:
+  secretName: lovable-tls
+  issuerRef:
+    name: letsencrypt-prod
+    kind: ClusterIssuer
+  dnsNames:
+    - "YOUR_DOMAIN.dev"
+    - "*.YOUR_DOMAIN.dev"

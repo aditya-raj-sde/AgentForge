@@ -1,0 +1,68 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: lovable-main-ingress
+  namespace: distributed-lovable-core
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "false"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "false"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-connect-timeout: "10"
+    nginx.ingress.kubernetes.io/proxy-http-version: "1.1"
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/configuration-snippet: |
+      proxy_set_header Upgrade $http_upgrade;
+      proxy_set_header Connection "upgrade";
+      proxy_set_header Host $host;
+      proxy_set_header X-Forwarded-Proto $scheme;
+spec:
+  ingressClassName: "nginx"
+  tls:
+    - hosts:
+        - lovable.YOUR_DOMAIN.dev
+        - www.lovable.YOUR_DOMAIN.dev
+        - api.YOUR_DOMAIN.dev
+        - "*.YOUR_DOMAIN.dev"
+      secretName: lovable-tls
+  rules:
+    - host: "lovable.YOUR_DOMAIN.dev"
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: lovable-frontend
+                port:
+                  number: 80
+    - host: "www.lovable.YOUR_DOMAIN.dev"
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: lovable-frontend
+                port:
+                  number: 80
+    - host: "*.YOUR_DOMAIN.dev"
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: lovable-proxy
+                port:
+                  number: 80
+    - host: "api.YOUR_DOMAIN.dev"
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: api-gateway
+                port:
+                  number: 80

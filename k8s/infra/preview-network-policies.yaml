@@ -1,0 +1,81 @@
+# k8s/infra/preview-network-policies.yaml
+
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: strict-preview-sandbox
+  namespace: distributed-lovable-previews
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    # Listing both Ingress and Egress here activates default-DENY for both directions.
+    # Every direction not explicitly allowed below is blocked.
+    - Egress
+
+  # --- INCOMING TRAFFIC (Ingress) ---
+  ingress:
+    # ONLY accept traffic from the lovable-proxy.
+    # Both conditions below must be true simultaneously (AND, not OR).
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: distributed-lovable-core
+          podSelector:
+            matchLabels:
+              app: lovable-proxy
+      ports:
+        - protocol: TCP
+          port: 5173 # Vite dev server port
+
+  # --- OUTGOING TRAFFIC (Egress) ---
+  egress:
+    # RULE 1: ALLOW DNS to kube-system only (not the full internet).
+    # CoreDNS runs in kube-system and has a private ClusterIP (10.x.x.x).
+    # Rule 3 blocks all private IPs, so without this rule DNS would be blocked too,
+    # breaking npm install and all hostname resolution including MinIO.
+    # Port 53 only — not all of kube-system — to avoid exposing metrics, kube-proxy, etc.
+    # Both UDP (small queries) and TCP (large responses) are needed or DNS silently fails.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+
+    # RULE 2: ALLOW syncer to reach MinIO in distributed-lovable-core.
+    # MinIO's ClusterIP is a private IP (10.x.x.x), so Rule 3 alone would block it.
+    # namespaceSelector works at the Kubernetes routing layer (not raw IP), so it
+    # punches through to MinIO even though its IP is in the blocked private range.
+    # Only port 9000 (MinIO S3 API) — not PostgreSQL (5432), Kafka (9092), etc.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: distributed-lovable-core
+      ports:
+        - protocol: TCP
+          port: 9000
+
+    # RULE 3: ALLOW public internet (for npm install) but block all private IP ranges.
+    # 0.0.0.0/0 = every IP in existence. The "except" list subtracts private ranges.
+    #
+    # These three ranges are the RFC 1918 standard — universally reserved for private
+    # networks and never used on the public internet. GKE assigns all pod IPs, node IPs,
+    # and Service ClusterIPs from within these ranges, so blocking them blocks the
+    # entire cluster internals:
+    #   10.0.0.0/8     — Kubernetes pod network, GKE node IPs (16M addresses)
+    #   192.168.0.0/16 — home/office networks, some cloud internals
+    #   172.16.0.0/12  — Docker networks, some K8s setups
+    #
+    # Rule 3 alone is NOT enough for DNS or MinIO because those also have private IPs
+    # and would be blocked by the except clauses. Rules 1 and 2 above handle those.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 192.168.0.0/16
+              - 172.16.0.0/12

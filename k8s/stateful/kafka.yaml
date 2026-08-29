@@ -1,0 +1,171 @@
+# k8s/stateful/kafka.yaml
+
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kafka
+  namespace: distributed-lovable-core
+spec:
+  selector:
+    matchLabels:
+      app: kafka
+  serviceName: kafka
+  replicas: 1
+  template:
+    metadata:
+      labels:
+        app: kafka
+    spec:
+      securityContext:
+        # The GCP Persistent Disk volume mounts with root:root ownership by default.
+        # fsGroup tells Kubernetes to chown the volume's group to 1000 before the
+        # container starts. Since Kafka runs as GID 1000, it can then write to its
+        # data directory. Remove this and Kafka crashes with "Permission denied".
+        fsGroup: 1000
+      containers:
+        - name: kafka
+          image: confluentinc/confluent-local:7.5.0
+          securityContext:
+            # Run Kafka as UID 1000 (appuser inside the Confluent image), not root.
+            # If an attacker exploits Kafka and escapes the container, they only get
+            # an unprivileged user on the host — not root. UID must match fsGroup's
+            # GID (1000) so the process can access the volume chowned above.
+            runAsUser: 1000
+            runAsGroup: 1000
+          ports:
+            # Port name here is a Kubernetes metadata label (must be lowercase).
+            # Completely separate from Kafka's own listener names (PLAINTEXT, CONTROLLER)
+            # which are uppercase Kafka config — two different systems, same port.
+            - containerPort: 9092
+              name: plaintext
+            - containerPort: 29093
+              name: controller
+          env:
+            # JVM heap for Kafka's Java process.
+            # Xms (start) == Xmx (max) == 512M so the heap never resizes at runtime.
+            # If Xms < Xmx, the JVM grows the heap dynamically which triggers a
+            # stop-the-world Full GC — every thread freezes for up to seconds,
+            # causing producer timeouts and consumer lag. Equal values prevent this.
+            # Must align with the memory request below (512Mi).
+            - name: KAFKA_HEAP_OPTS
+              value: "-Xms256M -Xmx256M"  # reduced from 512M
+
+            # Sets the root (fallback) log level for all loggers not explicitly listed.
+            - name: KAFKA_LOG4J_ROOT_LOGLEVEL
+              value: "ERROR"
+
+            # The Confluent image ships its own log4j.properties with explicit INFO/WARN
+            # entries for these loggers. Explicit logger entries override the root level,
+            # so root=ERROR alone would not silence them. This overrides each one directly.
+            - name: KAFKA_LOG4J_LOGGERS
+              value: "kafka=ERROR,org.apache.kafka=ERROR,state.change.logger=ERROR,kafka.controller=ERROR,kafka.coordinator=ERROR,kafka.server=ERROR,kafka.cluster=ERROR,kafka.log=ERROR"
+
+            # Same override but for the Kafka REST Proxy component bundled in the image.
+            - name: KAFKAREST_LOG4J_ROOT_LOGLEVEL
+              value: "ERROR"
+
+            - name: KAFKA_NODE_ID
+              value: "1"
+            - name: KAFKA_PROCESS_ROLES
+              value: "broker,controller"
+
+            # Maps each listener NAME to a security PROTOCOL.
+            # PLAINTEXT_HOST is a second listener specifically for external/local access
+            # (e.g. kubectl port-forward from your laptop). In-cluster clients use
+            # PLAINTEXT://kafka:9092. Local clients use PLAINTEXT_HOST://localhost:29092.
+            # Without PLAINTEXT_HOST, Kafka would advertise kafka:9092 to your laptop,
+            # which cannot resolve the in-cluster DNS name "kafka".
+            - name: KAFKA_LISTENER_SECURITY_PROTOCOL_MAP
+              value: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT"
+
+            - name: KAFKA_CONTROLLER_QUORUM_VOTERS
+              value: "1@kafka-0.kafka.distributed-lovable-core.svc.cluster.local:29093"
+
+            # The actual sockets Kafka binds to inside the container.
+            # 0.0.0.0 means "all network interfaces".
+            # PLAINTEXT_HOST binds on 29092 — the external-facing port.
+            - name: KAFKA_LISTENERS
+              value: "PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:29093,PLAINTEXT_HOST://0.0.0.0:29092"
+
+            # What Kafka tells clients to reconnect to after initial contact.
+            # PLAINTEXT://kafka:9092        → for pods inside the cluster
+            # PLAINTEXT_HOST://localhost:29092 → for kubectl port-forward from laptop
+            # CONTROLLER is intentionally absent — it is not a client-facing listener.
+            # Controller addressing is handled separately via KAFKA_CONTROLLER_QUORUM_VOTERS.
+            - name: KAFKA_ADVERTISED_LISTENERS
+              value: "PLAINTEXT://kafka.distributed-lovable-core.svc.cluster.local:9092,PLAINTEXT_HOST://localhost:29092"
+
+            - name: KAFKA_CONTROLLER_LISTENER_NAMES
+              value: "CONTROLLER"
+            - name: KAFKA_INTER_BROKER_LISTENER_NAME
+              value: "PLAINTEXT"
+            - name: KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR
+              value: "1"
+            - name: KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS
+              value: "0"
+            - name: KAFKA_TRANSACTION_STATE_LOG_MIN_ISR
+              value: "1"
+            - name: KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR
+              value: "1"
+            - name: CLUSTER_ID
+              value: "6PMpHYL9QkeyXRj9Nrp4KA"
+          readinessProbe:
+            tcpSocket:
+              port: 9092
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          startupProbe:
+            tcpSocket:
+              port: 9092
+            failureThreshold: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 250m
+              memory: 384Mi   # 256M heap + ~128M off-heap breathing room
+            limits:
+              cpu: 500m      # reduced from 1000m
+              # 768Mi > 256Mi heap because the JVM also needs off-heap memory:
+              # thread stacks, metaspace, GC overhead, OS buffers.
+              # If limit <= Xmx, the kernel OOM-killer will terminate the pod.
+              memory: 768Mi  # reduced from 1Gi
+
+          volumeMounts:
+            - name: kafka-data
+              mountPath: /var/lib/kafka/data
+
+  volumeClaimTemplates:
+    - metadata:
+        name: kafka-data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            # No storageClassName specified → Kubernetes uses GKE's default StorageClass
+            # (standard-rwo, backed by pd.csi.storage.gke.io — Google Persistent Disk).
+            # GKE auto-provisions a real GCP PD and binds it to this PVC automatically.
+            # Note: standard-rwo is zonal — the disk and pod must stay in the same GCP zone.
+            storage: 5Gi
+
+
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka
+  namespace: distributed-lovable-core
+spec:
+  clusterIP: None  # headless
+  selector:
+    app: kafka
+  ports:
+    - name: plaintext
+      port: 9092
+      targetPort: 9092
+    - name: controller
+      port: 29093
+      targetPort: 29093
